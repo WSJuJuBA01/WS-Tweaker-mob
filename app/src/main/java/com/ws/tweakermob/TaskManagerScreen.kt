@@ -19,6 +19,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -116,219 +117,224 @@ fun TaskManagerScreen(
         matchesSystem && matchesQuery
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .systemBarsPadding()
-            .padding(horizontal = 16.dp)
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background
     ) {
-        Row(
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 12.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .fillMaxSize()
+                .systemBarsPadding()
+                .padding(horizontal = 16.dp)
         ) {
-            Text(
-                text = "Диспетчер задач",
-                style = MaterialTheme.typography.headlineSmall
-            )
-
-            Spacer(Modifier.weight(1f))
-
-            TextButton(onClick = onBack) {
-                Text("Назад")
-            }
-        }
-
-        Text(
-            text = "ОЗУ свободно: ${ram.first} из ${ram.second} МБ",
-            style = MaterialTheme.typography.bodyMedium
-        )
-
-        Text(
-            text = "Процессов найдено: ${snapshot.processes.size}",
-            style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(top = 2.dp)
-        )
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Switch(
-                checked = showSystem,
-                onCheckedChange = { showSystem = it }
-            )
-
-            Text(
-                text = "Показать системные процессы",
-                modifier = Modifier.padding(start = 8.dp)
-            )
-        }
-
-        OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            label = { Text("Поиск по приложению, процессу или PID") },
-            singleLine = true,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 6.dp)
-        )
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Button(
-                onClick = { refresh() },
-                enabled = ready && !loading,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Обновить")
-            }
-
-            OutlinedButton(
-                onClick = onBack,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Закрыть")
-            }
-        }
-
-        if (!ready) {
-            Text(
-                text = "Для просмотра процессов запусти Shizuku и выдай WS Tweaker Mob доступ.",
-                color = MaterialTheme.colorScheme.error,
-                modifier = Modifier.padding(vertical = 8.dp)
-            )
-        }
-
-        if (loading) {
-            LinearProgressIndicator(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 4.dp)
-            )
-        }
+                    .padding(top = 12.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Диспетчер задач",
+                    style = MaterialTheme.typography.headlineSmall
+                )
 
-        snapshot.error?.let { error ->
+                Spacer(Modifier.weight(1f))
+
+                TextButton(onClick = onBack) {
+                    Text("Назад")
+                }
+            }
+
             Text(
-                text = "Ошибка: $error",
-                color = MaterialTheme.colorScheme.error,
-                modifier = Modifier.padding(vertical = 8.dp)
+                text = "ОЗУ свободно: ${ram.first} из ${ram.second} МБ",
+                style = MaterialTheme.typography.bodyMedium
             )
-        }
 
-        actionMessage?.let { message ->
             Text(
-                text = message,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(vertical = 4.dp)
+                text = "Процессов найдено: ${snapshot.processes.size}",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(top = 2.dp)
             )
-        }
 
-        if (
-            ready &&
-            !loading &&
-            snapshot.error == null &&
-            filteredProcesses.isEmpty()
-        ) {
-            Text(
-                text = if (snapshot.processes.isEmpty()) {
-                    "Процессы не найдены."
-                } else {
-                    "По этому запросу ничего не найдено."
-                },
-                modifier = Modifier.padding(vertical = 12.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Switch(
+                    checked = showSystem,
+                    onCheckedChange = { showSystem = it }
+                )
+
+                Text(
+                    text = "Показать системные процессы",
+                    modifier = Modifier.padding(start = 8.dp)
+                )
+            }
+
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                label = { Text("Поиск по приложению, процессу или PID") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
             )
-        }
 
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            contentPadding = PaddingValues(bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(
-                items = filteredProcesses,
-                key = { "${it.pid}_${it.processName}" }
-            ) { process ->
-
-                Card(
-                    modifier = Modifier.fillMaxWidth()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { refresh() },
+                    enabled = ready && !loading,
+                    modifier = Modifier.weight(1f)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Text("Обновить")
+                }
+
+                OutlinedButton(
+                    onClick = onBack,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Закрыть")
+                }
+            }
+
+            if (!ready) {
+                Text(
+                    text = "Для просмотра процессов запусти Shizuku и выдай WS Tweaker Mob доступ.",
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
+            }
+
+            if (loading) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                )
+            }
+
+            snapshot.error?.let { error ->
+                Text(
+                    text = "Ошибка: $error",
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
+            }
+
+            actionMessage?.let { message ->
+                Text(
+                    text = message,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(vertical = 4.dp)
+                )
+            }
+
+            if (
+                ready &&
+                !loading &&
+                snapshot.error == null &&
+                filteredProcesses.isEmpty()
+            ) {
+                Text(
+                    text = if (snapshot.processes.isEmpty()) {
+                        "Процессы не найдены."
+                    } else {
+                        "По этому запросу ничего не найдено."
+                    },
+                    modifier = Modifier.padding(vertical = 12.dp)
+                )
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(
+                    items = filteredProcesses,
+                    key = { "${it.pid}_${it.processName}" }
+                ) { process ->
+
+                    Card(
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(
-                            modifier = Modifier.weight(1f)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = process.label,
-                                style = MaterialTheme.typography.titleMedium
-                            )
-
-                            Text(
-                                text = process.processName,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-
-                            Text(
-                                text = "PID: ${process.pid} • UID: ${process.uid}",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-
-                            Text(
-                                text = "RAM: ${TaskManager.formatMemory(process.rssKb)}",
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-
-                            Text(
-                                text = if (process.isSystem) {
-                                    "Системный процесс"
-                                } else {
-                                    "Процесс приложения"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.secondary
-                            )
-
-                            process.packageName?.let { pkg ->
+                            Column(
+                                modifier = Modifier.weight(1f)
+                            ) {
                                 Text(
-                                    text = pkg,
+                                    text = process.label,
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+
+                                Text(
+                                    text = process.processName,
                                     style = MaterialTheme.typography.bodySmall
                                 )
-                            }
-                        }
 
-                        if (process.canStop) {
-                            TextButton(
-                                onClick = {
-                                    selectedProcess = process
-                                },
-                                enabled = ready && !loading
-                            ) {
-                                Text("Остановить")
+                                Text(
+                                    text = "PID: ${process.pid} • UID: ${process.uid}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+
+                                Text(
+                                    text = "RAM: ${TaskManager.formatMemory(process.rssKb)}",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+
+                                Text(
+                                    text = if (process.isSystem) {
+                                        "Системный процесс"
+                                    } else {
+                                        "Процесс приложения"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+
+                                process.packageName?.let { pkg ->
+                                    Text(
+                                        text = pkg,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
                             }
-                        } else {
-                            Text(
-                                text = if (process.isSystem) {
-                                    "Защищено"
-                                } else {
-                                    "Просмотр"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.secondary
-                            )
+
+                            if (process.canStop) {
+                                TextButton(
+                                    onClick = {
+                                        selectedProcess = process
+                                    },
+                                    enabled = ready && !loading
+                                ) {
+                                    Text("Остановить")
+                                }
+                            } else {
+                                Text(
+                                    text = if (process.isSystem) {
+                                        "Защищено"
+                                    } else {
+                                        "Просмотр"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
                         }
                     }
                 }
