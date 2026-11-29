@@ -189,6 +189,10 @@ fun App(state: ShizukuState) {
         mutableStateOf(false)
     }
 
+    var showMonitor by remember {
+        mutableStateOf(false)
+    }
+
     val ready = state == ShizukuState.READY
 
     fun reload() {
@@ -244,7 +248,14 @@ fun App(state: ShizukuState) {
                 )
     }
 
-    if (showTasks) {
+    if (showMonitor) {
+        DeviceMonitorScreen(
+            onBack = {
+                showMonitor = false
+                reload()
+            }
+        )
+    } else if (showTasks) {
         TaskManagerScreen(
             ready = ready,
             onBack = {
@@ -340,6 +351,17 @@ fun App(state: ShizukuState) {
                         .padding(top = 8.dp)
                 ) {
                     Text("Диспетчер задач")
+                }
+
+                Button(
+                    onClick = {
+                        showMonitor = true
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                ) {
+                    Text("Мониторинг устройства")
                 }
 
                 Row(
