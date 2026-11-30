@@ -32,7 +32,6 @@ data class TaskSnapshot(
     val sampledAtMillis: Long = System.currentTimeMillis()
 )
 
-/** Сводка процессов одного установленного приложения или одного отдельного системного процесса. */
 data class ProcessGroup(
     val key: String,
     val label: String,
@@ -63,7 +62,11 @@ data class ProcessAuditResult(
     val error: String? = null
 )
 
-private data class CpuTicks(
+/*
+ * Уникальное имя важно: DeviceMonitor.kt уже объявляет собственный CpuTicks.
+ * Этот тип относится только к TaskManager.
+ */
+private data class TaskManagerCpuTicks(
     val total: Long
 )
 
@@ -78,7 +81,7 @@ private data class NetworkRate(
 )
 
 private data class RuntimeMetrics(
-    val systemCpuTicks: CpuTicks?,
+    val systemCpuTicks: TaskManagerCpuTicks?,
     val processCpuTicks: Map<Int, Long>,
     val networkCounters: Map<Int, NetworkCounter>
 )
@@ -98,8 +101,9 @@ object TaskManager {
     private var previousNetworkSampleTime: Long? = null
 
     /**
-     * Загружает все процессы, видимые Shizuku shell (`ps -A`), и измеряет дельты CPU/сети.
-     * Вызывать с фонового потока. Синхронизация не позволяет двум опросам портить дельты.
+     * Загружает все процессы, видимые Shizuku shell (`ps -A`),
+     * и измеряет дельты CPU/сети.
+     * Вызывать с фонового потока.
      */
     @Synchronized
     fun load(context: Context): TaskSnapshot {
@@ -148,11 +152,15 @@ object TaskManager {
         val uidIndex = header.indexOf("UID")
         val rssIndex = header.indexOf("RSS")
         val nameIndex = listOf("NAME", "COMMAND", "CMD", "ARGS")
-            .firstNotNullOfOrNull { header.indexOf(it).takeIf { index -> index >= 0 } }
-            ?: -1
+            .firstNotNullOfOrNull {
+                header.indexOf(it).takeIf { index -> index >= 0 }
+            } ?: -1
 
         if (pidIndex < 0 || uidIndex < 0 || rssIndex < 0 || nameIndex < 0) {
-            return TaskSnapshot(emptyList(), "В выводе ps отсутствуют обязательные столбцы")
+            return TaskSnapshot(
+                emptyList(),
+                "В выводе ps отсутствуют обязательные столбцы"
+            )
         }
 
         val installedApps = try {
@@ -176,6 +184,7 @@ object TaskManager {
         )
 
         val rawProcesses = mutableListOf<RawProcess>()
+
         for (line in lines.drop(headerIndex + 1)) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
@@ -283,6 +292,7 @@ object TaskManager {
             .map { (key, members) ->
                 val knownCpu = members.mapNotNull { it.cpuPercent }
                 val uidLabels = members.map { it.uid }.distinct()
+
                 ProcessGroup(
                     key = key,
                     label = members.first().label,
@@ -293,7 +303,7 @@ object TaskManager {
                     cpuPercent = if (knownCpu.isEmpty()) null else {
                         knownCpu.sum().coerceIn(0f, 100f)
                     },
-                    // У всех процессов одного UID счётчик общий; берём его один раз, не суммируем.
+                    // Счётчик сети общий для UID — берём его один раз.
                     downloadBytesPerSecond = members.firstNotNullOfOrNull {
                         it.downloadBytesPerSecond
                     },
@@ -343,13 +353,16 @@ object TaskManager {
                 checkedProcessCount = candidates.size,
                 suspiciousPaths = emptyList(),
                 unmappedAppProcesses = unknownOwners,
-                error = result.err.ifBlank { "Не удалось прочитать пути процессов" }
+                error = result.err.ifBlank {
+                    "Не удалось прочитать пути процессов"
+                }
             )
         }
 
         val processByPid = snapshot.processes.associateBy { it.pid }
         val findings = result.out.lineSequence().mapNotNull { line ->
             if (!line.startsWith("__EXE__")) return@mapNotNull null
+
             val payload = line.removePrefix("__EXE__")
             val separator = payload.indexOf('|')
             if (separator <= 0) return@mapNotNull null
@@ -360,6 +373,7 @@ object TaskManager {
             if (path.isBlank()) return@mapNotNull null
 
             val process = processByPid[pid] ?: return@mapNotNull null
+
             ProcessAuditFinding(
                 pid = pid,
                 processName = process.processName,
@@ -380,6 +394,7 @@ object TaskManager {
 
         val appInfo = getApplicationInfo(context, packageName)
             ?: return failure("Приложение не найдено")
+
         if ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0) {
             return failure("Остановка системных приложений через этот экран отключена")
         }
@@ -435,7 +450,7 @@ object TaskManager {
         }
     }
 
-    /** Удаляет сторонний пакет из текущего Android-профиля. Системные APK не стирает. */
+    /** Удаляет сторонний пакет из текущего Android-профиля. */
     fun uninstallUserApp(context: Context, packageName: String): ShellResult {
         val validation = validateManageablePackage(context, packageName)
         if (validation != null) return validation
@@ -498,9 +513,10 @@ object TaskManager {
             return RuntimeMetrics(null, emptyMap(), emptyMap())
         }
 
-        var systemTicks: CpuTicks? = null
+        var systemTicks: TaskManagerCpuTicks? = null
         var networkSection = false
         var uidStatSection = false
+
         val processTicks = mutableMapOf<Int, Long>()
         val xtNetwork = mutableMapOf<Int, NetworkCounter>()
         val legacyNetwork = mutableMapOf<Int, NetworkCounter>()
@@ -519,19 +535,30 @@ object TaskManager {
 
             if (line.startsWith("__PROC__")) {
                 val separator = line.indexOf('|')
+
+                // "__PROC__" занимает 8 символов: PID начинается с индекса 8.
                 if (separator > 8) {
                     val pid = line.substring(8, separator).toIntOrNull()
-                    val ticks = parseProcessCpuTicks(line.substring(separator + 1))
-                    if (pid != null && ticks != null) processTicks[pid] = ticks
+                    val ticks = parseProcessCpuTicks(
+                        line.substring(separator + 1)
+                    )
+                    if (pid != null && ticks != null) {
+                        processTicks[pid] = ticks
+                    }
                 }
                 continue
             }
 
             if (!networkSection && line.startsWith("cpu ")) {
-                val fields = line.trim().split(Regex("\\s+")).drop(1)
+                val fields = line.trim()
+                    .split(Regex("\\s+"))
+                    .drop(1)
                     .mapNotNull { it.toLongOrNull() }
+
                 // guest/guest_nice уже входят в user/nice, поэтому берём первые 8 полей.
-                if (fields.isNotEmpty()) systemTicks = CpuTicks(fields.take(8).sum())
+                if (fields.isNotEmpty()) {
+                    systemTicks = TaskManagerCpuTicks(fields.take(8).sum())
+                }
                 continue
             }
 
@@ -539,10 +566,12 @@ object TaskManager {
 
             if (uidStatSection && line.startsWith("__UID__")) {
                 val parts = line.removePrefix("__UID__").split('|')
+
                 if (parts.size >= 3) {
                     val uid = parts[0].toIntOrNull()
                     val rx = parts[1].trim().toLongOrNull()
                     val tx = parts[2].trim().toLongOrNull()
+
                     if (uid != null && rx != null && tx != null) {
                         legacyNetwork[uid] = NetworkCounter(rx, tx)
                     }
@@ -552,7 +581,8 @@ object TaskManager {
 
             if (uidStatSection) continue
 
-            // Формат xt_qtaguid: idx iface acct_tag_hex uid_tag_int cnt_set rx_bytes rx_packets tx_bytes tx_packets.
+            // Формат xt_qtaguid:
+            // idx iface acct_tag_hex uid_tag_int cnt_set rx_bytes rx_packets tx_bytes tx_packets.
             val columns = line.trim().split(Regex("\\s+"))
             if (columns.size < 9 || columns[0] == "idx") continue
 
@@ -560,6 +590,7 @@ object TaskManager {
             val rx = columns[5].toLongOrNull() ?: continue
             val tx = columns[7].toLongOrNull() ?: continue
             val old = xtNetwork[uid]
+
             xtNetwork[uid] = NetworkCounter(
                 rxBytes = (old?.rxBytes ?: 0L) + rx,
                 txBytes = (old?.txBytes ?: 0L) + tx
@@ -568,10 +599,16 @@ object TaskManager {
 
         // Используем xt_qtaguid, а недостающие UID дополняем старым /proc/uid_stat.
         val network = xtNetwork.toMutableMap()
+
         for ((uid, counter) in legacyNetwork) {
             if (uid !in network) network[uid] = counter
         }
-        return RuntimeMetrics(systemTicks, processTicks, network)
+
+        return RuntimeMetrics(
+            systemTicks,
+            processTicks,
+            network
+        )
     }
 
     private fun calculateProcessCpuRates(
@@ -579,6 +616,7 @@ object TaskManager {
     ): Map<Int, Float> {
         val currentSystem = metrics.systemCpuTicks?.total
         val previousSystem = previousSystemCpuTicks
+
         val totalDelta = if (currentSystem != null && previousSystem != null) {
             currentSystem - previousSystem
         } else {
@@ -586,6 +624,7 @@ object TaskManager {
         }
 
         val result = mutableMapOf<Int, Float>()
+
         if (totalDelta > 0L) {
             for ((pid, currentTicks) in metrics.processCpuTicks) {
                 val before = previousProcessCpuTicks[pid] ?: continue
@@ -599,7 +638,10 @@ object TaskManager {
             }
         }
 
-        if (currentSystem != null) previousSystemCpuTicks = currentSystem
+        if (currentSystem != null) {
+            previousSystemCpuTicks = currentSystem
+        }
+
         previousProcessCpuTicks = metrics.processCpuTicks
         return result
     }
@@ -609,6 +651,7 @@ object TaskManager {
         nowElapsed: Long
     ): Map<Int, NetworkRate> {
         val previousTime = previousNetworkSampleTime
+
         val elapsedSeconds = if (previousTime != null && nowElapsed > previousTime) {
             (nowElapsed - previousTime) / 1000.0
         } else {
@@ -616,16 +659,23 @@ object TaskManager {
         }
 
         val rates = mutableMapOf<Int, NetworkRate>()
+
         if (elapsedSeconds > 0.0) {
             for ((uid, counter) in current) {
                 val previous = previousNetworkCounters[uid] ?: continue
+
                 val rxDelta = counter.rxBytes - previous.rxBytes
                 val txDelta = counter.txBytes - previous.txBytes
+
                 if (rxDelta < 0L || txDelta < 0L) continue
 
                 rates[uid] = NetworkRate(
-                    rxBytesPerSecond = (rxDelta / elapsedSeconds).toLong().coerceAtLeast(0L),
-                    txBytesPerSecond = (txDelta / elapsedSeconds).toLong().coerceAtLeast(0L)
+                    rxBytesPerSecond = (rxDelta / elapsedSeconds)
+                        .toLong()
+                        .coerceAtLeast(0L),
+                    txBytesPerSecond = (txDelta / elapsedSeconds)
+                        .toLong()
+                        .coerceAtLeast(0L)
                 )
             }
         }
@@ -636,16 +686,20 @@ object TaskManager {
     }
 
     private fun parseProcessCpuTicks(statLine: String): Long? {
-        // comm в скобках может содержать пробелы, поэтому делим только после последней ')'.
+        // comm в скобках может содержать пробелы, поэтому делим после последней ')'.
         val closingParenthesis = statLine.lastIndexOf(')')
-        if (closingParenthesis < 0 || closingParenthesis + 1 >= statLine.length) return null
+        if (closingParenthesis < 0 || closingParenthesis + 1 >= statLine.length) {
+            return null
+        }
 
         // Хвост начинается с поля 3 (state): utime=поле 14, stime=поле 15.
         val fields = statLine.substring(closingParenthesis + 1)
             .trim()
             .split(Regex("\\s+"))
+
         val userTicks = fields.getOrNull(11)?.toLongOrNull() ?: return null
         val systemTicks = fields.getOrNull(12)?.toLongOrNull() ?: return null
+
         return userTicks + systemTicks
     }
 
@@ -670,13 +724,17 @@ object TaskManager {
     }
 
     private fun isApplicationUid(uidText: String, uidNumber: Int?): Boolean {
-        if (appUidRegex.matches(uidText) || isolatedUidRegex.matches(uidText)) return true
+        if (appUidRegex.matches(uidText) || isolatedUidRegex.matches(uidText)) {
+            return true
+        }
+
         val appId = uidNumber?.rem(100000) ?: return false
         return appId >= 10000
     }
 
     private fun isIsolatedUid(uidText: String, uidNumber: Int?): Boolean {
         if (isolatedUidRegex.matches(uidText)) return true
+
         val appId = uidNumber?.rem(100000) ?: return false
         return appId in 99000..99999
     }
@@ -688,18 +746,27 @@ object TaskManager {
         if (!packageRegex.matches(packageName)) {
             return failure("Некорректное имя пакета")
         }
+
         if (packageName == context.packageName) {
-            return failure("Нельзя управлять самим WS Tweaker Mob из диспетчера")
+            return failure(
+                "Нельзя управлять самим WS Tweaker Mob из диспетчера"
+            )
         }
+
         if (Tweaks.isProtected(context, packageName)) {
             return failure("Этот системный компонент защищён от изменения")
         }
+
         if (getApplicationInfo(context, packageName) == null) {
             return failure("Приложение не установлено для текущего пользователя")
         }
+
         if (!ShizukuShell.isRunning() || !ShizukuShell.hasPermission()) {
-            return failure("Нужен запущенный Shizuku с выданным разрешением")
+            return failure(
+                "Нужен запущенный Shizuku с выданным разрешением"
+            )
         }
+
         return null
     }
 
@@ -713,7 +780,8 @@ object TaskManager {
         null
     }
 
-    private fun failure(message: String): ShellResult = ShellResult(-1, "", message)
+    private fun failure(message: String): ShellResult =
+        ShellResult(-1, "", message)
 
     fun formatMemory(kb: Long): String {
         return when {
@@ -722,26 +790,40 @@ object TaskManager {
                 "%.2f ГБ",
                 kb / 1024.0 / 1024.0
             )
+
             kb >= 1024L -> String.format(
                 Locale.getDefault(),
                 "%.1f МБ",
                 kb / 1024.0
             )
+
             else -> "$kb КБ"
         }
     }
 
     fun formatSpeed(bytesPerSecond: Long?): String {
         if (bytesPerSecond == null) return "недоступно"
+
         val bytes = bytesPerSecond.coerceAtLeast(0L).toDouble()
+
         return when {
             bytes >= 1024.0 * 1024.0 -> String.format(
-                Locale.getDefault(), "%.2f МБ/с", bytes / 1024.0 / 1024.0
+                Locale.getDefault(),
+                "%.2f МБ/с",
+                bytes / 1024.0 / 1024.0
             )
+
             bytes >= 1024.0 -> String.format(
-                Locale.getDefault(), "%.1f КБ/с", bytes / 1024.0
+                Locale.getDefault(),
+                "%.1f КБ/с",
+                bytes / 1024.0
             )
-            else -> String.format(Locale.getDefault(), "%.0f Б/с", bytes)
+
+            else -> String.format(
+                Locale.getDefault(),
+                "%.0f Б/с",
+                bytes
+            )
         }
     }
 }
