@@ -57,6 +57,57 @@ private data class CpuTicks(
     val idle: Long
 )
 
+/** Всё, что удалось прочитать одной командой через Shizuku. */
+private class ShellData(
+    val ticks: Map<String, CpuTicks>,
+    val curKhz: Map<Int, Long>,
+    val maxKhz: Map<Int, Long>,
+    val zoneTypes: Map<Int, String>,
+    val zoneTemps: Map<Int, String>,
+    val gpuFiles: Map<String, String>,
+    val devfreqCur: Map<String, Long>
+)
+
+private val GPU_USAGE_PATHS = listOf(
+    "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage",
+    "/sys/class/kgsl/kgsl-3d0/devfreq/gpu/load",
+    "/sys/class/misc/mali0/device/utilization",
+    "/sys/devices/platform/gpu/gpu_busy",
+    "/sys/class/devfreq/gpu/load",
+    "/sys/kernel/ged/hal/gpu_utilization",
+    "/sys/module/ged/parameters/gpu_loading"
+)
+
+private val GPU_FREQ_PATHS = listOf(
+    "/sys/class/kgsl/kgsl-3d0/gpuclk",
+    "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq",
+    "/sys/class/devfreq/gpu/cur_freq",
+    "/sys/devices/platform/gpu/devfreq/gpu/cur_freq"
+)
+
+/**
+ * Обычным приложениям Android закрывает /proc/stat и часть /sys, поэтому всё читаем
+ * из оболочки Shizuku одной командой: grep -H печатает «путь:значение».
+ */
+private val SHELL_SCRIPT: String = listOf(
+    "grep '^cpu' /proc/stat",
+    "grep -H . /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq " +
+        "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq 2>/dev/null",
+    "grep -H . /sys/class/thermal/thermal_zone*/type " +
+        "/sys/class/thermal/thermal_zone*/temp 2>/dev/null",
+    "grep -H . ${(GPU_USAGE_PATHS + GPU_FREQ_PATHS).joinToString(" ")} " +
+        "/sys/class/devfreq/*/cur_freq 2>/dev/null"
+).joinToString("; ")
+
+private val SOC_SENSOR_MARKERS = listOf(
+    "cpu",
+    "soc",
+    "gpu",
+    "ap_thermal",
+    "ap-thermal",
+    "cluster"
+)
+
 class DeviceMonitor(context: Context) {
 
     private val appContext = context.applicationContext
@@ -68,14 +119,17 @@ class DeviceMonitor(context: Context) {
     }
 
     fun sample(): DeviceSnapshot {
-        val currentTicks = readCpuTicks()
+        val shell = readShell()
+
+        val currentTicks = shell?.ticks?.takeIf { it.isNotEmpty() } ?: readCpuTicks()
         val cpuLoads = calculateCpuLoads(currentTicks)
 
-        val coreIndexes = currentTicks.keys
+        val tickIndexes = currentTicks.keys
             .filter { it.startsWith("cpu") && it != "cpu" }
             .mapNotNull { it.removePrefix("cpu").toIntOrNull() }
-            .distinct()
-            .sorted()
+        val shellIndexes = (shell?.curKhz?.keys ?: emptySet<Int>()) +
+            (shell?.maxKhz?.keys ?: emptySet<Int>())
+        val coreIndexes = (tickIndexes + shellIndexes).distinct().sorted()
 
         val coreCount = if (coreIndexes.isNotEmpty()) {
             (coreIndexes.maxOrNull() ?: 0) + 1
@@ -87,8 +141,10 @@ class DeviceMonitor(context: Context) {
             CpuCoreReading(
                 index = index,
                 usagePercent = cpuLoads["cpu$index"],
-                frequencyMhz = readCpuFrequencyMhz(index, false),
-                maxFrequencyMhz = readCpuFrequencyMhz(index, true)
+                frequencyMhz = shell?.curKhz?.get(index)?.let { khzToMhz(it) }
+                    ?: readCpuFrequencyMhz(index, false),
+                maxFrequencyMhz = shell?.maxKhz?.get(index)?.let { khzToMhz(it) }
+                    ?: readCpuFrequencyMhz(index, true)
             )
         }
 
@@ -180,7 +236,7 @@ class DeviceMonitor(context: Context) {
             ramAvailableBytes = memoryInfo.availMem,
             batteryPercent = batteryPercent,
             batteryTemperatureC = batteryTemperature,
-            socTemperatureC = readSocTemperatureC(),
+            socTemperatureC = shell?.let { socTempFrom(it) } ?: readSocTemperatureC(),
             batteryVoltageMv = batteryVoltage,
             batteryCurrentMa = batteryCurrentMa,
             batteryStatus = batteryStatusText(batteryStatusCode),
@@ -192,11 +248,170 @@ class DeviceMonitor(context: Context) {
                 vendor = gpu.first,
                 renderer = gpu.second,
                 openGlVersion = gpu.third,
-                usagePercent = readGpuUsagePercent(),
-                frequencyMhz = readGpuFrequencyMhz()
+                usagePercent = shell?.let { gpuUsageFrom(it) } ?: readGpuUsagePercent(),
+                frequencyMhz = shell?.let { gpuFreqFrom(it) } ?: readGpuFrequencyMhz()
             )
         )
     }
+
+    // ---------- чтение через Shizuku ----------
+
+    private fun readShell(): ShellData? {
+        if (!ShizukuShell.isRunning() || !ShizukuShell.hasPermission()) return null
+        val result = ShizukuShell.exec(SHELL_SCRIPT)
+        if (result.out.isBlank()) return null
+        return parseShell(result.out)
+    }
+
+    private fun parseShell(output: String): ShellData {
+        val ticks = mutableMapOf<String, CpuTicks>()
+        val cur = mutableMapOf<Int, Long>()
+        val max = mutableMapOf<Int, Long>()
+        val zoneTypes = mutableMapOf<Int, String>()
+        val zoneTemps = mutableMapOf<Int, String>()
+        val gpuFiles = mutableMapOf<String, String>()
+        val devfreq = mutableMapOf<String, Long>()
+
+        val cpuFreqRegex =
+            Regex("^/sys/devices/system/cpu/cpu(\\d+)/cpufreq/(scaling_cur_freq|cpuinfo_max_freq)$")
+        val zoneRegex = Regex("^/sys/class/thermal/thermal_zone(\\d+)/(type|temp)$")
+        val devfreqRegex = Regex("^/sys/class/devfreq/([^/]+)/cur_freq$")
+        val coreNameRegex = Regex("cpu\\d+")
+
+        for (rawLine in output.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+
+            if (line.startsWith("cpu")) {
+                val parts = line.split(Regex("\\s+"))
+                val name = parts[0]
+                if (name != "cpu" && !name.matches(coreNameRegex)) continue
+
+                val values = parts.drop(1).mapNotNull { it.toLongOrNull() }
+                if (values.size < 4) continue
+
+                val total = values.take(8).sum()
+                val idle = values.getOrElse(3) { 0L } + values.getOrElse(4) { 0L }
+                ticks[name] = CpuTicks(total = total, idle = idle)
+                continue
+            }
+
+            val colon = line.indexOf(':')
+            if (colon <= 0) continue
+            val path = line.substring(0, colon)
+            val value = line.substring(colon + 1).trim()
+            if (value.isEmpty()) continue
+
+            val freqMatch = cpuFreqRegex.matchEntire(path)
+            if (freqMatch != null) {
+                val core = freqMatch.groupValues[1].toInt()
+                val khz = value.toLongOrNull()
+                if (khz != null) {
+                    if (freqMatch.groupValues[2] == "scaling_cur_freq") {
+                        cur[core] = khz
+                    } else {
+                        max[core] = khz
+                    }
+                }
+                continue
+            }
+
+            val zoneMatch = zoneRegex.matchEntire(path)
+            if (zoneMatch != null) {
+                val zone = zoneMatch.groupValues[1].toInt()
+                if (zoneMatch.groupValues[2] == "type") {
+                    zoneTypes[zone] = value.lowercase()
+                } else {
+                    zoneTemps[zone] = value
+                }
+                continue
+            }
+
+            val devfreqMatch = devfreqRegex.matchEntire(path)
+            if (devfreqMatch != null) {
+                val raw = value.toLongOrNull()
+                if (raw != null) devfreq[devfreqMatch.groupValues[1]] = raw
+                continue
+            }
+
+            // У многострочных файлов берём только первую строку
+            if (path !in gpuFiles) gpuFiles[path] = value
+        }
+
+        return ShellData(
+            ticks = ticks,
+            curKhz = cur,
+            maxKhz = max,
+            zoneTypes = zoneTypes,
+            zoneTemps = zoneTemps,
+            gpuFiles = gpuFiles,
+            devfreqCur = devfreq
+        )
+    }
+
+    private fun khzToMhz(raw: Long): Float? =
+        (raw / 1000f).takeIf { it > 0f && it < 10000f }
+
+    private fun socTempFrom(data: ShellData): Float? {
+        val temperatures = data.zoneTypes.mapNotNull { (zone, type) ->
+            if (SOC_SENSOR_MARKERS.none { marker -> type.contains(marker) }) {
+                return@mapNotNull null
+            }
+            val raw = data.zoneTemps[zone]?.toFloatOrNull() ?: return@mapNotNull null
+            val celsius = if (raw > 1000f) raw / 1000f else raw
+            celsius.takeIf { it in 0f..125f }
+        }
+        return temperatures.maxOrNull()
+    }
+
+    private fun parseUsage(value: String): Float? {
+        val withPercent = Regex("(-?\\d+(?:\\.\\d+)?)\\s*%")
+            .find(value)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toFloatOrNull()
+
+        val number = withPercent
+            ?: value.split(Regex("\\s+")).firstOrNull()?.toFloatOrNull()
+
+        return number?.takeIf { it in 0f..100f }
+    }
+
+    private fun gpuUsageFrom(data: ShellData): Float? {
+        for (path in GPU_USAGE_PATHS) {
+            val value = data.gpuFiles[path] ?: continue
+            val usage = parseUsage(value)
+            if (usage != null) return usage
+        }
+        return null
+    }
+
+    private fun gpuFreqFrom(data: ShellData): Float? {
+        val direct = GPU_FREQ_PATHS.firstNotNullOfOrNull { path ->
+            data.gpuFiles[path]?.toLongOrNull()
+        }
+
+        val raw = direct ?: data.devfreqCur.entries
+            .firstOrNull {
+                val name = it.key.lowercase()
+                name.contains("gpu") || name.contains("mali") || name.contains("kgsl")
+            }
+            ?.value
+            ?: return null
+
+        return gpuFreqToMhz(raw)
+    }
+
+    private fun gpuFreqToMhz(raw: Long): Float? {
+        val mhz = when {
+            raw >= 100_000_000L -> raw / 1_000_000f
+            raw >= 10_000L -> raw / 1000f
+            else -> raw.toFloat()
+        }
+        return mhz.takeIf { it > 0f && it < 5000f }
+    }
+
+    // ---------- запасной вариант: прямое чтение файлов ----------
 
     private fun calculateCpuLoads(
         current: Map<String, CpuTicks>
@@ -256,7 +471,7 @@ class DeviceMonitor(context: Context) {
         } ?: return null
 
         // Linux cpufreq обычно отдаёт kHz.
-        return (raw / 1000f).takeIf { it > 0f && it < 10000f }
+        return khzToMhz(raw)
     }
 
     private fun readSocTemperatureC(): Float? {
@@ -271,16 +486,9 @@ class DeviceMonitor(context: Context) {
                 ?.lowercase()
                 ?: return@mapNotNull null
 
-            val isSocSensor = listOf(
-                "cpu",
-                "soc",
-                "gpu",
-                "ap_thermal",
-                "ap-thermal",
-                "cluster"
-            ).any { marker -> type.contains(marker) }
-
-            if (!isSocSensor) return@mapNotNull null
+            if (SOC_SENSOR_MARKERS.none { marker -> type.contains(marker) }) {
+                return@mapNotNull null
+            }
 
             val raw = readText(File(zone, "temp"))
                 ?.trim()
@@ -295,42 +503,19 @@ class DeviceMonitor(context: Context) {
     }
 
     private fun readGpuUsagePercent(): Float? {
-        val candidates = listOf(
-            "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage",
-            "/sys/class/kgsl/kgsl-3d0/devfreq/gpu/load",
-            "/sys/class/misc/mali0/device/utilization",
-            "/sys/devices/platform/gpu/gpu_busy",
-            "/sys/class/devfreq/gpu/load"
-        )
-
-        for (path in candidates) {
+        for (path in GPU_USAGE_PATHS) {
             val value = readText(File(path))?.trim().orEmpty()
             if (value.isEmpty()) continue
 
-            val withPercent = Regex("(-?\\d+(?:\\.\\d+)?)\\s*%")
-                .find(value)
-                ?.groupValues
-                ?.getOrNull(1)
-                ?.toFloatOrNull()
-
-            val number = withPercent ?: value.toFloatOrNull()
-            if (number != null && number in 0f..100f) {
-                return number
-            }
+            val usage = parseUsage(value)
+            if (usage != null) return usage
         }
 
         return null
     }
 
     private fun readGpuFrequencyMhz(): Float? {
-        val candidates = listOf(
-            "/sys/class/kgsl/kgsl-3d0/gpuclk",
-            "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq",
-            "/sys/class/devfreq/gpu/cur_freq",
-            "/sys/devices/platform/gpu/devfreq/gpu/cur_freq"
-        )
-
-        val direct = candidates.firstNotNullOfOrNull { path ->
+        val direct = GPU_FREQ_PATHS.firstNotNullOfOrNull { path ->
             readText(File(path))?.trim()?.toLongOrNull()
         }
 
@@ -347,13 +532,7 @@ class DeviceMonitor(context: Context) {
             }
             ?: return null
 
-        val mhz = when {
-            raw >= 100_000_000L -> raw / 1_000_000f
-            raw >= 10_000L -> raw / 1000f
-            else -> raw.toFloat()
-        }
-
-        return mhz.takeIf { it > 0f && it < 5000f }
+        return gpuFreqToMhz(raw)
     }
 
     private fun readGpuInfo(): Triple<String, String, String> {
