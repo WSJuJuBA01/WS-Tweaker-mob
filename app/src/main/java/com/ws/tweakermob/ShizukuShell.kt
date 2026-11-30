@@ -1,4 +1,3 @@
-
 package com.ws.tweakermob
 
 import android.content.pm.PackageManager
@@ -22,7 +21,7 @@ object ShizukuShell {
 
     private const val REQUEST_CODE = 1001
 
-    // Защита от бесконечно зависших команд.
+    // Защита от бесконечно зависших команд (по умолчанию).
     private const val COMMAND_TIMEOUT_MS = 30_000L
 
     // Не позволяем неожиданно огромному выводу съесть всю память.
@@ -67,10 +66,13 @@ object ShizukuShell {
      * Важно:
      * - Вызывать только с фонового потока.
      * - stdout и stderr читаются параллельно.
-     * - Команда автоматически завершается по тайм-ауту.
+     * - Команда автоматически завершается по тайм-ауту [timeoutMs].
      */
-    fun exec(command: String): ShellResult {
-        var process: Process? = null
+    fun exec(
+        command: String,
+        timeoutMs: Long = COMMAND_TIMEOUT_MS
+    ): ShellResult {
+        var started: Process? = null
 
         return try {
             if (!isRunning()) {
@@ -89,12 +91,19 @@ object ShizukuShell {
                 )
             }
 
-            process = newProcess.invoke(
+            val proc = newProcess.invoke(
                 null,
                 arrayOf("sh", "-c", command),
                 null,
                 null
             ) as Process
+            started = proc
+
+            // Закрываем stdin: команды, которые вдруг читают ввод, не зависнут.
+            try {
+                proc.outputStream.close()
+            } catch (_: Throwable) {
+            }
 
             val output = AtomicReference("")
             val error = AtomicReference("")
@@ -105,7 +114,7 @@ object ShizukuShell {
             // иначе заполнение одного из pipe может заблокировать команду.
             val stdoutThread = Thread(
                 {
-                    output.set(readLimited(process.inputStream))
+                    output.set(readLimited(proc.inputStream))
                 },
                 "Shizuku-stdout"
             ).apply {
@@ -115,7 +124,7 @@ object ShizukuShell {
 
             val stderrThread = Thread(
                 {
-                    error.set(readLimited(process.errorStream))
+                    error.set(readLimited(proc.errorStream))
                 },
                 "Shizuku-stderr"
             ).apply {
@@ -127,19 +136,19 @@ object ShizukuShell {
             val watchdog = Thread(
                 {
                     try {
-                        Thread.sleep(COMMAND_TIMEOUT_MS)
+                        Thread.sleep(timeoutMs)
 
                         if (!finished.get()) {
                             timedOut.set(true)
-                            process.destroy()
+                            proc.destroy()
 
                             try {
-                                process.inputStream.close()
+                                proc.inputStream.close()
                             } catch (_: Throwable) {
                             }
 
                             try {
-                                process.errorStream.close()
+                                proc.errorStream.close()
                             } catch (_: Throwable) {
                             }
                         }
@@ -154,7 +163,7 @@ object ShizukuShell {
             }
 
             val exitCode = try {
-                process.waitFor()
+                proc.waitFor()
             } finally {
                 finished.set(true)
                 watchdog.interrupt()
@@ -168,7 +177,7 @@ object ShizukuShell {
                 ShellResult(
                     code = -2,
                     out = output.get().trim(),
-                    err = "Команда Shizuku превысила лимит ${COMMAND_TIMEOUT_MS / 1000} секунд"
+                    err = "Команда Shizuku превысила лимит ${timeoutMs / 1000} секунд"
                 )
             } else {
                 ShellResult(
@@ -179,7 +188,7 @@ object ShizukuShell {
             }
         } catch (throwable: Throwable) {
             try {
-                process?.destroy()
+                started?.destroy()
             } catch (_: Throwable) {
             }
 
