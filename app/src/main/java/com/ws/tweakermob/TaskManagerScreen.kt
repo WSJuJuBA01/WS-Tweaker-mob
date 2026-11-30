@@ -1,18 +1,17 @@
-
 package com.ws.tweakermob
 
+import android.content.Context
+import android.content.ContextWrapper
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -41,12 +40,29 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+
+private const val REFRESH_INTERVAL_MS = 3000L
+
+/** Не опрашиваем Shizuku, пока приложение свёрнуто. */
+private fun isAppVisible(context: Context): Boolean {
+    var current: Context? = context
+    while (current is ContextWrapper) {
+        if (current is LifecycleOwner) {
+            return current.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        }
+        current = current.baseContext
+    }
+    return true
+}
 
 @Composable
 fun TaskManagerScreen(
@@ -97,27 +113,40 @@ fun TaskManagerScreen(
 
     BackHandler(enabled = !showPerformance, onBack = onBack)
 
-    fun refresh() {
+    suspend fun doRefresh() {
         if (!ready || loading || actionBusy) return
 
         loading = true
-        scope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    val newSnapshot = TaskManager.load(context)
-                    val newRam = Tweaks.ramMb(context)
-                    Pair(newSnapshot, newRam)
-                }
-                snapshot = result.first
-                ram = result.second
-            } catch (throwable: Throwable) {
-                snapshot = TaskSnapshot(
-                    emptyList(),
-                    throwable.message ?: "Ошибка чтения процессов"
-                )
-            } finally {
-                loading = false
+        try {
+            // Этап 1: быстрый список — показываем сразу.
+            val quick = withContext(Dispatchers.IO) {
+                TaskManager.loadQuick(context)
             }
+            ram = Tweaks.ramMb(context)
+
+            snapshot = if (quick.error != null && snapshot.processes.isNotEmpty()) {
+                // Временный сбой: оставляем прошлый список и показываем ошибку.
+                snapshot.copy(error = quick.error)
+            } else {
+                quick
+            }
+
+            // Этап 2: CPU и сеть — дополняют уже показанный список.
+            if (quick.error == null) {
+                val full = withContext(Dispatchers.IO) {
+                    TaskManager.enrich(quick)
+                }
+                snapshot = full
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (throwable: Throwable) {
+            snapshot = TaskSnapshot(
+                emptyList(),
+                throwable.message ?: throwable.toString()
+            )
+        } finally {
+            loading = false
         }
     }
 
@@ -138,44 +167,60 @@ fun TaskManagerScreen(
                 }
             }
             actionBusy = false
+
             val detail = result.out.ifBlank { result.err }
             actionMessage = if (result.ok) {
                 "$title: ${detail.ifBlank { "выполнено" }.take(180)}"
             } else {
                 "$title: ${detail.ifBlank { "ошибка, код ${result.code}" }.take(180)}"
             }
+
             TaskManager.resetSamples()
-            refresh()
+
+            // Если как раз шло обновление — дожидаемся его и обновляем ещё раз.
+            var waited = 0
+            while (loading && waited < 100) {
+                delay(100L)
+                waited++
+            }
+            doRefresh()
         }
     }
 
-    LaunchedEffect(ready) {
-        if (ready) {
-            TaskManager.resetSamples()
-            refresh()
-            while (isActive) {
-                delay(2500L)
-                if (!loading && !actionBusy) refresh()
-            }
-        } else {
+    LaunchedEffect(ready, showPerformance) {
+        if (!ready) {
             snapshot = TaskSnapshot(emptyList())
+            return@LaunchedEffect
+        }
+
+        // Пока открыты «Режимы производительности» — не опрашиваем процессы.
+        if (showPerformance) return@LaunchedEffect
+
+        TaskManager.resetSamples()
+        while (isActive) {
+            if (isAppVisible(context)) {
+                doRefresh()
+            }
+            delay(REFRESH_INTERVAL_MS)
         }
     }
 
     val allGroups = remember(snapshot.processes) {
         TaskManager.groupProcesses(snapshot.processes)
     }
-    val shownGroups = allGroups.filter { group ->
-        val matchesSystem = showSystem || !group.isSystem
-        val matchesQuery = query.isBlank() ||
-            group.label.contains(query, ignoreCase = true) ||
-            group.packageName.orEmpty().contains(query, ignoreCase = true) ||
-            group.uid.contains(query, ignoreCase = true) ||
-            group.processes.any { process ->
-                process.processName.contains(query, ignoreCase = true) ||
-                    process.pid.toString().contains(query)
-            }
-        matchesSystem && matchesQuery
+    val shownGroups = remember(allGroups, showSystem, query) {
+        allGroups.filter { group ->
+            val matchesSystem = showSystem || !group.isSystem
+            val matchesQuery = query.isBlank() ||
+                group.label.contains(query, ignoreCase = true) ||
+                group.packageName.orEmpty().contains(query, ignoreCase = true) ||
+                group.uid.contains(query, ignoreCase = true) ||
+                group.processes.any { process ->
+                    process.processName.contains(query, ignoreCase = true) ||
+                        process.pid.toString().contains(query)
+                }
+            matchesSystem && matchesQuery
+        }
     }
 
     if (showPerformance) {
@@ -210,164 +255,200 @@ fun TaskManagerScreen(
                     }
                 }
 
-                Text(
-                    text = "ОЗУ свободно: ${ram.first} из ${ram.second} МБ",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Text(
-                    text = "Процессов: ${snapshot.processes.size} • Групп: ${allGroups.size}",
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(top = 2.dp)
-                )
-                Text(
-                    text = "Список ps -A: фоновые и системные процессы включены. Доступность зависит от прав Shizuku и ограничений прошивки.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.padding(top = 3.dp)
-                )
-                Text(
-                    text = "RAM показана как RSS: сумма резидентной памяти процессов, поэтому общие страницы могут учитываться повторно.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary
-                )
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = { refresh() },
-                        enabled = ready && !loading && !actionBusy,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Обновить")
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            if (!auditBusy && ready && snapshot.processes.isNotEmpty()) {
-                                auditBusy = true
-                                scope.launch {
-                                    val result = withContext(Dispatchers.IO) {
-                                        TaskManager.audit(snapshot)
-                                    }
-                                    auditResult = result
-                                    auditBusy = false
-                                }
-                            }
-                        },
-                        enabled = ready && !auditBusy && !loading && snapshot.processes.isNotEmpty(),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(if (auditBusy) "Проверка…" else "Проверить процессы")
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = { showPerformance = true },
-                    enabled = ready,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp)
-                ) {
-                    Text("Режимы производительности")
-                }
-                Text(
-                    text = "Это безопасные системные твики из раздела «Ускорение», а не аппаратный разгон частот CPU/GPU.",
-                    color = MaterialTheme.colorScheme.secondary,
-                    style = MaterialTheme.typography.bodySmall
-                )
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Switch(
-                        checked = showSystem,
-                        onCheckedChange = { showSystem = it }
-                    )
-                    Text(
-                        text = "Показывать системные процессы",
-                        modifier = Modifier.padding(start = 8.dp)
-                    )
-                }
-
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    label = { Text("Поиск по приложению, процессу, UID или PID") },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp)
-                )
-
-                if (!ready) {
-                    Text(
-                        text = "Для чтения полного списка процессов запусти Shizuku и выдай WS Tweaker Mob разрешение.",
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(vertical = 8.dp)
-                    )
-                }
-
-                if (loading || actionBusy) {
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 5.dp)
-                    )
-                }
-
-                actionMessage?.let { message ->
-                    Text(
-                        text = message,
-                        color = MaterialTheme.colorScheme.primary,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(vertical = 4.dp)
-                    )
-                }
-
-                snapshot.error?.let { error ->
-                    Text(
-                        text = "Ошибка: $error",
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(vertical = 8.dp)
-                    )
-                }
-                Text(
-                    text = "Сетевая скорость зависит от UID-счётчиков ядра. Если они закрыты прошивкой, вместо скорости будет указано «недоступно».",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary
-                )
-
-                if (ready && !loading && snapshot.error == null && shownGroups.isEmpty()) {
-                    Text(
-                        text = if (snapshot.processes.isEmpty()) {
-                            "Процессы не найдены."
-                        } else {
-                            "По этому запросу ничего не найдено."
-                        },
-                        modifier = Modifier.padding(vertical = 12.dp)
-                    )
-                }
-
+                // Всё остальное (шапка + список) прокручивается вместе.
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    contentPadding = PaddingValues(top = 8.dp, bottom = 20.dp),
+                    contentPadding = PaddingValues(bottom = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp)
                 ) {
+                    item(key = "summary") {
+                        Column {
+                            Text(
+                                text = "ОЗУ свободно: ${ram.first} из ${ram.second} МБ",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                text = "Процессов: ${snapshot.processes.size} • Групп: ${allGroups.size}",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                            Text(
+                                text = "Список ps -A: фоновые и системные процессы включены. Доступность зависит от прав Shizuku и ограничений прошивки.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.padding(top = 3.dp)
+                            )
+                            Text(
+                                text = "RAM показана как RSS: сумма резидентной памяти процессов, поэтому общие страницы могут учитываться повторно.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                    }
+
+                    item(key = "actions") {
+                        Column {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = { scope.launch { doRefresh() } },
+                                    enabled = ready && !actionBusy,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Обновить")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        if (!auditBusy && ready && snapshot.processes.isNotEmpty()) {
+                                            auditBusy = true
+                                            val current = snapshot
+                                            scope.launch {
+                                                val result = withContext(Dispatchers.IO) {
+                                                    try {
+                                                        TaskManager.audit(current)
+                                                    } catch (throwable: Throwable) {
+                                                        ProcessAuditResult(
+                                                            checkedProcessCount = 0,
+                                                            suspiciousPaths = emptyList(),
+                                                            unmappedAppProcesses = emptyList(),
+                                                            error = throwable.message
+                                                                ?: throwable.toString()
+                                                        )
+                                                    }
+                                                }
+                                                auditResult = result
+                                                auditBusy = false
+                                            }
+                                        }
+                                    },
+                                    enabled = ready && !auditBusy && snapshot.processes.isNotEmpty(),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (auditBusy) "Проверка…" else "Проверить процессы")
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = { showPerformance = true },
+                                enabled = ready,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp)
+                            ) {
+                                Text("Режимы производительности")
+                            }
+                            Text(
+                                text = "Это безопасные системные твики из раздела «Ускорение», а не аппаратный разгон частот CPU/GPU.",
+                                color = MaterialTheme.colorScheme.secondary,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+
+                    item(key = "filters") {
+                        Column {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Switch(
+                                    checked = showSystem,
+                                    onCheckedChange = { showSystem = it }
+                                )
+                                Text(
+                                    text = "Показывать системные процессы",
+                                    modifier = Modifier.padding(start = 8.dp)
+                                )
+                            }
+
+                            OutlinedTextField(
+                                value = query,
+                                onValueChange = { query = it },
+                                label = { Text("Поиск: приложение, процесс, UID, PID") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp)
+                            )
+                        }
+                    }
+
+                    item(key = "status") {
+                        Column {
+                            if (!ready) {
+                                Text(
+                                    text = "Для чтения полного списка процессов запусти Shizuku и выдай WS Tweaker Mob разрешение.",
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.padding(vertical = 4.dp)
+                                )
+                            }
+
+                            if (loading || actionBusy) {
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 5.dp)
+                                )
+                            }
+
+                            actionMessage?.let { message ->
+                                Text(
+                                    text = message,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(vertical = 4.dp)
+                                )
+                            }
+
+                            snapshot.error?.let { error ->
+                                Text(
+                                    text = "Ошибка: $error",
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(vertical = 4.dp)
+                                )
+                            }
+
+                            snapshot.note?.let { note ->
+                                Text(
+                                    text = "Загрузка: $note",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.padding(vertical = 2.dp)
+                                )
+                            }
+
+                            Text(
+                                text = "Сетевая скорость зависит от UID-счётчиков ядра. Если они закрыты прошивкой, вместо скорости будет указано «недоступно».",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+
+                            if (ready && !loading && snapshot.error == null && shownGroups.isEmpty()) {
+                                Text(
+                                    text = if (snapshot.processes.isEmpty()) {
+                                        "Процессы не найдены."
+                                    } else {
+                                        "По этому запросу ничего не найдено."
+                                    },
+                                    modifier = Modifier.padding(vertical = 12.dp)
+                                )
+                            }
+                        }
+                    }
+
                     items(
                         items = shownGroups,
                         key = { it.key }
                     ) { group ->
                         ProcessGroupCard(
                             group = group,
-                            enabled = ready && !loading && !actionBusy,
+                            // Раньше кнопка блокировалась на время каждого обновления.
+                            enabled = ready && !actionBusy,
                             onManage = { selectedGroup = group }
                         )
                     }
